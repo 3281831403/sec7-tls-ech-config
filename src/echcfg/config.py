@@ -5,6 +5,10 @@ ECHConfig structures.  Each structure carries a version, a two byte body
 length, a one byte config id, a KEM identifier, a length prefixed public key,
 a length prefixed list of (KDF, AEAD) suites, the maximum inner name length,
 the outer public name and an extension block.
+
+Every declared length is authoritative: the bytes it spans must end exactly
+where the next field starts (or at the end of the enclosing structure), so a
+truncated or padded input is rejected instead of being silently accepted.
 """
 
 from __future__ import annotations
@@ -20,8 +24,9 @@ AEAD_CHACHA20_POLY1305 = 0x0003
 
 MAX_NAME = 253
 MAX_LABEL = 63
+PUBLIC_KEY_LENGTHS = (32, 65)
 _ERROR = "invalid ech configuration"
-_ALPHABET = set(string.ascii_letters + string.digits + "-")
+_ALPHABET = set(string.ascii_lowercase + string.digits + "-")
 
 
 def _u16(value):
@@ -31,10 +36,21 @@ def _u16(value):
     return number.to_bytes(2, "big")
 
 
+def _u8(value):
+    number = int(value)
+    if not 0 <= number <= 0xFF:
+        raise ValueError(_ERROR)
+    return bytes([number])
+
+
 def _suites_bytes(suites):
     out = b""
     for kdf, aead in suites:
         out += _u16(kdf) + _u16(aead)
+    if not out:
+        raise ValueError(_ERROR)
+    if len(out) % 4:
+        raise ValueError(_ERROR)
     return out
 
 
@@ -49,7 +65,7 @@ def validate_public_name(name):
     if not 1 <= len(raw) <= MAX_NAME:
         raise ValueError(_ERROR)
     labels = name.split(".")
-    if len(labels) < 1:
+    if len(labels) < 2:
         raise ValueError(_ERROR)
     for label in labels:
         if not 1 <= len(label) <= MAX_LABEL:
@@ -63,20 +79,21 @@ def validate_public_name(name):
 
 def encode_config(config):
     """Encode one ECHConfig, including its version and body length."""
+    version = _u16(config["version"])
+    config_id = _u8(config["config_id"])
+    kem_id = _u16(config["kem_id"])
     suites = _suites_bytes(config["cipher_suites"])
-    if not suites:
-        raise ValueError(_ERROR)
     name = validate_public_name(config["public_name"]).encode("ascii")
     max_name = int(config["maximum_name_length"])
     if not 1 <= max_name <= 255:
         raise ValueError(_ERROR)
     public_key = bytes(config["public_key"])
-    if not 1 <= len(public_key) <= 65:
+    if len(public_key) not in PUBLIC_KEY_LENGTHS:
         raise ValueError(_ERROR)
     extensions = bytes(config.get("extensions", b""))
     body = (
-        bytes([int(config["config_id"]) & 0xFF])
-        + _u16(config["kem_id"])
+        config_id
+        + kem_id
         + _u16(len(public_key))
         + public_key
         + _u16(len(suites))
@@ -87,7 +104,7 @@ def encode_config(config):
         + _u16(len(extensions))
         + extensions
     )
-    return _u16(config["version"]) + _u16(len(body) + 1) + body
+    return version + _u16(len(body)) + body
 
 
 def parse_config(raw):
@@ -98,16 +115,19 @@ def parse_config(raw):
     version = int.from_bytes(data[:2], "big")
     length = int.from_bytes(data[2:4], "big")
     body = data[4:]
-    if length > len(body):
+    # The body length must cover exactly the bytes that follow it.
+    if length != len(body):
         raise ValueError(_ERROR)
-    if len(body) < 8:
+    if len(body) < 3:
         raise ValueError(_ERROR)
     config_id = body[0]
     kem_id = int.from_bytes(body[1:3], "big")
     pos = 3
+    if pos + 2 > len(body):
+        raise ValueError(_ERROR)
     pk_len = int.from_bytes(body[pos : pos + 2], "big")
     pos += 2
-    if pk_len > len(body):
+    if pk_len not in PUBLIC_KEY_LENGTHS:
         raise ValueError(_ERROR)
     if pos + pk_len > len(body):
         raise ValueError(_ERROR)
@@ -117,7 +137,9 @@ def parse_config(raw):
         raise ValueError(_ERROR)
     suites_len = int.from_bytes(body[pos : pos + 2], "big")
     pos += 2
-    if suites_len % 2 or pos + suites_len > len(body):
+    if suites_len == 0 or suites_len % 4:
+        raise ValueError(_ERROR)
+    if pos + suites_len > len(body):
         raise ValueError(_ERROR)
     suites = []
     end = pos + suites_len
@@ -148,7 +170,8 @@ def parse_config(raw):
         raise ValueError(_ERROR)
     ext_len = int.from_bytes(body[pos : pos + 2], "big")
     pos += 2
-    if pos + ext_len > len(body):
+    # The extension length must leave the cursor exactly at the body tail.
+    if pos + ext_len != len(body):
         raise ValueError(_ERROR)
     extensions = body[pos : pos + ext_len]
     return {
@@ -178,7 +201,8 @@ def parse_config_list(raw):
     if len(data) < 2:
         raise ValueError(_ERROR)
     total = int.from_bytes(data[:2], "big")
-    if total > len(data) - 2:
+    # The total must equal the bytes that follow it, no more and no less.
+    if total != len(data) - 2:
         raise ValueError(_ERROR)
     configs = []
     seen = set()
@@ -191,6 +215,8 @@ def parse_config_list(raw):
         if end > len(data):
             raise ValueError(_ERROR)
         config = parse_config(data[pos:end])
+        if config["config_id"] in seen:
+            raise ValueError(_ERROR)
         seen.add(config["config_id"])
         configs.append(config)
         pos = end
@@ -199,25 +225,31 @@ def parse_config_list(raw):
     return configs
 
 
+def _copy_config(config):
+    copy = dict(config)
+    if "cipher_suites" in copy:
+        copy["cipher_suites"] = list(copy["cipher_suites"])
+    return copy
+
+
 def select_config(configs, kem_id, kdf_id, aead_id):
     """Return the first config of the advertised version matching all three."""
     kem = int(kem_id)
     suite = (int(kdf_id), int(aead_id))
-    for config in reversed(list(configs)):
+    for config in configs:
         if config.get("version") != ECH_VERSION:
             continue
         if config.get("kem_id") != kem:
             continue
         if suite not in list(config.get("cipher_suites", ())):
             continue
-        return dict(config)
+        return _copy_config(config)
     raise ValueError(_ERROR)
 
 
 def build_retry_configs(configs):
     """Re-advertise the usable configs, in their original order."""
     usable = [config for config in configs if config.get("version") == ECH_VERSION]
-    usable = [config for config in usable if config.get("kem_id") in (KEM_X25519, KEM_P256)]
     if not usable:
         raise ValueError(_ERROR)
     return encode_config_list(usable)
@@ -252,7 +284,7 @@ def open_client_hello(raw, kem_id, kdf_id, aead_id):
         result["retry_configs"] = retry
         return result
     result["stage"] = "policy"
-    if int(chosen["config_id"]) < 0:
+    if int(chosen["config_id"]) == 0:
         result["reason"] = "reserved_config_id"
         return result
     try:
